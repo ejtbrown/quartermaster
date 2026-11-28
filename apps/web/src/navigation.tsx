@@ -1,4 +1,11 @@
-import { createContext, useContext, useEffect, useRef, useState } from 'react';
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import type { ReactNode } from 'react';
 import type { Membership } from '@quartermaster/contracts';
 import { confirmAction } from './ConfirmDialog';
@@ -117,19 +124,45 @@ export function EstateNavigation({
   const [mobile] = useState(
     () => window.matchMedia('(max-width: 639px)').matches,
   );
-  const [route, setRoute] = useState(() =>
+  const [requestedRoute, setRoute] = useState(() =>
     readDestination(window.location.hash, membership, mobile),
   );
+  // A credential refresh can change capabilities without changing tenant or
+  // actor. Do not render a previously permitted view with the new membership.
+  const route = readDestination(
+    destination(
+      requestedRoute.section,
+      Object.fromEntries(requestedRoute.params),
+    ),
+    membership,
+    mobile,
+  );
+  const currentMembership = useRef(membership);
   const current = useRef(window.location.hash),
     index = useRef(0),
     locked = useRef(false),
     reverting = useRef(false);
   const listPosition = useRef<{ y: number; focus?: string }>({ y: 0 });
+  const parse = (hash: string) =>
+    readDestination(hash, currentMembership.current, mobile);
   const canonical = (hash: string) => {
-    const next = readDestination(hash, membership, mobile);
-    next.params.set('workspace', membership.tenantId);
+    const next = parse(hash);
+    next.params.set('workspace', currentMembership.current.tenantId);
     return destination(next.section, Object.fromEntries(next.params));
   };
+  const reconcileCurrent = () => {
+    // A pending navigation owns the browser location until it settles.
+    if (!current.current || locked.current || reverting.current) return;
+    const normalized = canonical(current.current);
+    if (normalized === current.current) return;
+    current.current = normalized;
+    window.history.replaceState(window.history.state, '', normalized);
+    setRoute(parse(normalized));
+  };
+  useLayoutEffect(() => {
+    currentMembership.current = membership;
+    reconcileCurrent();
+  }, [membership]);
   const snapshot = () =>
     window.history.replaceState(
       {
@@ -142,14 +175,14 @@ export function EstateNavigation({
       current.current,
     );
   const apply = (hash: string, restore = false) => {
-    const prior = readDestination(current.current, membership, mobile);
-    const next = readDestination(hash, membership, mobile);
+    const prior = parse(current.current);
+    const next = parse(hash);
     const returning =
       next.section === 'Assets' &&
       !next.params.get('asset') &&
       (prior.section !== 'Assets' || Boolean(prior.params.get('asset')));
     current.current = hash;
-    setRoute(readDestination(hash, membership, mobile));
+    setRoute(next);
     const state = restore
       ? window.history.state
       : returning
@@ -166,14 +199,15 @@ export function EstateNavigation({
     );
   };
   const go: Navigation['go'] = async (hash, options = {}) => {
-    const next = canonical(hash);
-    if (next === current.current) return true;
+    if (canonical(hash) === current.current) return true;
     if (locked.current) return false;
     locked.current = true;
     try {
       if (options.discard !== false && !(await allowLeaving())) return false;
+      const next = canonical(hash);
+      if (next === current.current) return true;
       snapshot();
-      const prior = readDestination(current.current, membership, mobile);
+      const prior = parse(current.current);
       if (prior.section === 'Assets' && !prior.params.get('asset'))
         listPosition.current = {
           y: window.scrollY,
@@ -189,6 +223,7 @@ export function EstateNavigation({
       return true;
     } finally {
       locked.current = false;
+      reconcileCurrent();
     }
   };
   useEffect(() => {
@@ -199,19 +234,21 @@ export function EstateNavigation({
     const back = async () => {
       if (reverting.current) {
         reverting.current = false;
+        reconcileCurrent();
         return;
       }
-      const next = canonical(window.location.hash);
-      if (next === current.current) {
+      const requestedHash = window.location.hash;
+      const next = canonical(requestedHash);
+      const nextIndex = window.history.state?.estateIndex;
+      if (next === current.current && nextIndex === index.current) {
         if (window.location.hash !== next)
           window.history.replaceState({ estateIndex: index.current }, '', next);
         return;
       }
       if (locked.current) return;
       locked.current = true;
-      const nextIndex = window.history.state?.estateIndex;
-      const parsed = readDestination(next, membership, mobile);
-      const prior = readDestination(current.current, membership, mobile);
+      const parsed = parse(next);
+      const prior = parse(current.current);
       const discards =
         parsed.section !== prior.section ||
         parsed.params.get('asset') !== prior.params.get('asset');
@@ -229,16 +266,18 @@ export function EstateNavigation({
             current.current,
           );
       } else {
+        const normalized = canonical(requestedHash);
         index.current =
           typeof nextIndex === 'number' ? nextIndex : index.current + 1;
         window.history.replaceState(
           { ...window.history.state, estateIndex: index.current },
           '',
-          next,
+          normalized,
         );
-        apply(next, true);
+        apply(normalized, true);
       }
       locked.current = false;
+      reconcileCurrent();
     };
     const capturePosition = () => {
       if (!locked.current && window.location.hash === current.current)

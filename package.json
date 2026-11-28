@@ -34,6 +34,7 @@
     "@types/react-dom": "19.2.7",
     "esbuild": "0.28.2",
     "@electric-sql/pglite": "0.5.8",
+    "jsdom": "31.0.1",
     "prettier": "3.9.6",
     "typescript": "7.0.2",
     "vitest": "5.0.0",
