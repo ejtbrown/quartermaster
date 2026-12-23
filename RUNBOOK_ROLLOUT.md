@@ -95,7 +95,7 @@ Before each affected feature release, close its P1 questions from `DESIGN.md`.
 - Development's expected account ID is recorded in protected configuration and checked against `default` profile STS output. Production's expected account/role is recorded when its separate account is created after church acceptance. Account guards must require distinct development/production IDs, with separate state, resources, and roles; do not point production at the existing development account.
 - Read-only account checks verify the intended standard CloudFront/WAF resources and absence of an unintended subscription association; Free-plan eligibility is no longer a gate.
 - GitHub CodeConnections/CodeBuild runner integration targets only this repository and has branch/event filters.
-- `dev` and `main` are protected. Required reviews/checks and production environment approval are enabled.
+- Preserve the long-lived `dev` and `main` branches. The Mill serializer requires reviewed PRs, passing checks and the DNT project Session Lock; never substitute an unreviewed direct push. No production environment or production approval is configured.
 - No long-lived AWS keys are stored in GitHub or the repository.
 - No App Store/Play credentials or signing material are required for the web release. Existing private material must not enter the repository or logs.
 
@@ -174,48 +174,33 @@ GitHub Actions is the workflow UI/control plane for pull requests to the public 
 ```text
 feature → PR to dev
   → format/lint/type/unit/contract/security/IaC checks
-  → build artifacts and SBOM
+  → build artifacts and dependency audit
   → offline Terraform validation (account-backed speculative plans run only after review)
 ```
 
 Fork PRs receive no signing/deployment secrets, local SSH credentials, or private-network access. A workflow must not check out and run untrusted PR code under `pull_request_target`. Persistent local hosts are not public-PR runners; no native release lane is required in v1.
 
-### 4.2 Development pipeline
+### 4.2 Development pipeline (live)
 
-CodePipeline V2 watches `dev` through CodeConnections:
-
-```text
-Source commit
-  → CodeBuild verify/build
-  → package immutable artifacts
-  → Terraform dev saved plan
-  → policy and destructive-change gate
-  → apply saved plan
-  → database expand migration
-  → deploy services/web
-  → smoke/integration/accessibility checks
-  → record artifact, plan, migration, metrics, and cost dimensions
-```
-
-### 4.3 Production pipeline
-
-Release PR flows `dev` → `main`. CodePipeline V2 watches `main`:
+`quartermaster-dev` is a QUEUED CodePipeline V2 watching only `dev` through CodeConnections, with automatic change detection:
 
 ```text
-Source commit
-  → reproduce verify/build and checksums
-  → production saved plan
-  → policy/security/migration/backup review
-  → manual production approval
-  → apply the reviewed saved plan
-  → expand migration
-  → canary service/web deploy
-  → smoke/SLO/security/cost checks
-  → complete rollout or rollback
-  → release tag/evidence
+Reviewed feature PR → dev merge under project Session Lock
+  → Source (exact dev commit)
+  → VerifyAndBuild (CodeBuild: verify, offline IaC tests, audit, Chromium browser suite)
+  → immutable artifact manifest/checksums
+  → DeployDevelopment (publish web/API/worker and smoke-test)
+  → verify exact /api/health release SHA
+  → full product regression and ticket-specific deployed acceptance
 ```
 
-Production never deploys directly from `dev`, an unreviewed workspace, or an ad hoc locally rebuilt artifact. The same immutable web artifact serves both phone and desktop experiences.
+The pipeline has no routine release approval gate. It cannot apply Terraform or run schema changes; reviewed account-backed saved plans and approved migrations remain operator procedures when a ticket requires them. The unprivileged GitHub Actions runner remains separate from the deployment role.
+
+### 4.3 Main promotion (Dev-only; production future)
+
+While production does not exist, promotion means a reviewed `dev` → `main` PR after validated Dev delivery. The serializer confirms the proposed promotion tree matches the validated Dev tree (commit SHAs may differ), merges the reviewed PR, then verifies the actual main tree and successful exact-revision GitHub Actions check. **Do not start the Dev pipeline from main and do not wait for a production release that does not exist.** Record the successful Dev release, acceptance results, promotion and main CI as the current finish line. Never delete either long-lived branch.
+
+When the separately scoped production account, infrastructure and pipeline exist, main will become the production release source. That future pipeline will use its own account guard, saved plan, deployment roles, and verification. Production will never deploy directly from `dev`, the current Dev account, or an ad hoc local build.
 
 ### 4.4 Mobile browser release validation; native lane deferred
 
@@ -418,7 +403,7 @@ Security/tenant/data/safety triggers disable the affected path immediately and b
 4. Run core smoke and compatibility checks.
 5. Preserve failed artifact/log/correlation evidence.
 
-Use the pipeline’s supported rollback job. Do not rebuild the “same” version locally.
+For a failed Mill release in Dev, retain the Session Lock, history-preservingly revert the failed merge on `dev`, wait for the exact revert revision to pass the normal automatic pipeline, and verify the restored equivalent tree, health and affected behavior before releasing the lock. The existing deploy job attempts immediate alias/web restoration if its own smoke checks fail. Reconcile any partial restoration and retain recovery evidence; do not reset or force-push branches. Do not rebuild an ad hoc artifact locally.
 
 ### 9.2 AI/model defect or cost spike
 

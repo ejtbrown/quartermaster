@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { parse } from 'yaml';
 
 describe('disposable CI toolchain installation', () => {
   it('scopes Lambda alias management to the exact unqualified function', () => {
@@ -38,5 +39,46 @@ describe('disposable CI toolchain installation', () => {
       '$CODEBUILD_SRC_DIR/.local/toolchain/node_modules/.bin:$PATH',
     );
     expect(pipeline).not.toContain('npm install --global');
+  });
+});
+
+describe('The Mill dev-only release contract', () => {
+  it('checks both long-lived branches but never gives GitHub Actions deployment authority', () => {
+    const workflow = parse(
+      readFileSync('.github/workflows/verify.yml', 'utf8'),
+    );
+    expect(workflow.on.pull_request.branches).toEqual(['dev', 'main']);
+    expect(workflow.on.push.branches).toEqual(['dev', 'main']);
+    expect(workflow.on.pull_request_target).toBeUndefined();
+    expect(workflow.permissions).toEqual({ contents: 'read' });
+    expect(Object.keys(workflow.jobs)).toEqual(['verify']);
+    expect(workflow.jobs.verify['runs-on']).toContain(
+      'codebuild-quartermaster-dev-checks-',
+    );
+    const steps = workflow.jobs.verify.steps;
+    expect(steps[0].with['persist-credentials']).toBe(false);
+    expect(steps.map((step: { run?: string }) => step.run)).toEqual(
+      expect.arrayContaining([
+        'pnpm verify',
+        'pnpm infra:check',
+        'pnpm audit --audit-level high',
+      ]),
+    );
+  });
+
+  it('independently verifies the dev release and browser suite before packaging', () => {
+    const spec = parse(readFileSync('buildspec.yml', 'utf8'));
+    const commands: string[] = spec.phases.build.commands;
+    const packageIndex = commands.indexOf('node tools/package-release.mjs');
+    expect(packageIndex).toBeGreaterThan(0);
+    for (const check of [
+      'pnpm verify',
+      'pnpm infra:check',
+      'pnpm audit --audit-level high',
+      'pnpm test:e2e',
+    ]) {
+      expect(commands.indexOf(check)).toBeGreaterThanOrEqual(0);
+      expect(commands.indexOf(check)).toBeLessThan(packageIndex);
+    }
   });
 });
