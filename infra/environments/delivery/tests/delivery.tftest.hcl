@@ -40,6 +40,14 @@ run "pipeline_roles_and_branch" {
     error_message = "This is development only, never main/production."
   }
   assert {
+    condition     = one(aws_codepipeline.release[0].stage[0].action).configuration["DetectChanges"] == "true"
+    error_message = "The Mill requires automatic deployment on eligible dev branch changes."
+  }
+  assert {
+    condition     = [for stage in aws_codepipeline.release[0].stage : stage.name] == ["Source", "VerifyAndBuild", "DeployDevelopment"]
+    error_message = "Dev release must verify and deploy without a production or routine approval stage."
+  }
+  assert {
     condition     = !aws_codebuild_project.checks[0].environment[0].privileged_mode && aws_codebuild_project.checks[0].concurrent_build_limit == 1
     error_message = "Checks must remain unprivileged and bounded."
   }
