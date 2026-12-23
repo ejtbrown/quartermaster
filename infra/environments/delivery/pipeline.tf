@@ -59,12 +59,16 @@ resource "aws_iam_role_policy" "deploy" {
     Statement = [
       { Effect = "Allow", Action = ["s3:PutObject", "s3:GetObject", "s3:GetObjectVersion"], Resource = "${aws_s3_bucket.delivery["web"].arn}/*" },
       { Effect = "Allow", Action = ["s3:ListBucket", "s3:GetBucketLocation"], Resource = aws_s3_bucket.delivery["web"].arn },
-      { Effect = "Allow", Action = ["lambda:UpdateFunctionCode", "lambda:GetFunctionConfiguration", "lambda:GetFunction", "lambda:PublishVersion"], Resource = aws_lambda_function.api.arn },
-      { Effect = "Allow", Action = ["lambda:GetAlias", "lambda:UpdateAlias"], Resource = "${aws_lambda_function.api.arn}:live" },
-      { Effect = "Allow", Action = ["lambda:InvokeFunction"], Resource = "${aws_lambda_function.api.arn}:*" },
-      { Effect = "Allow", Action = ["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation"], Resource = aws_cloudfront_distribution.site.arn },
-      { Effect = "Allow", Action = ["cloudformation:DescribeStacks"], Resource = aws_cloudformation_stack.edge_free.id },
-      { Effect = "Allow", Action = ["pricingplanmanager:GetSubscription"], Resource = aws_cloudformation_stack.edge_free.outputs["SubscriptionArn"] }
+      { Effect = "Allow", Action = ["lambda:UpdateFunctionCode", "lambda:GetFunctionConfiguration", "lambda:GetFunction", "lambda:PublishVersion"], Resource = concat([aws_lambda_function.api.arn], var.enable_workspace ? [local.worker_arn] : []) },
+      # Alias-management APIs authorize against the unqualified function ARN.
+      # Runtime invocation remains qualified; no other function is granted.
+      { Effect = "Allow", Action = ["lambda:GetAlias", "lambda:UpdateAlias"], Resource = concat([aws_lambda_function.api.arn], var.enable_workspace ? [local.worker_arn] : []) },
+      { Effect = "Allow", Action = ["lambda:InvokeFunction"], Resource = concat(["${aws_lambda_function.api.arn}:*"], var.enable_workspace ? ["${local.worker_arn}:*"] : []) },
+      { Effect = "Allow", Action = ["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation", "cloudfront:GetDistribution"], Resource = aws_cloudfront_distribution.site.arn },
+      { Effect = "Allow", Action = ["wafv2:GetWebACL"], Resource = aws_wafv2_web_acl.site.arn },
+      # ListSubscriptions has no resource-level IAM scope. Read metadata only;
+      # the release validator filters the exact distribution and web ACL.
+      { Effect = "Allow", Action = ["pricingplanmanager:ListSubscriptions"], Resource = "*" }
     ]
   })
 }
@@ -135,9 +139,10 @@ resource "aws_codebuild_project" "release" {
         QM_EXPECTED_ACCOUNT_ID = var.expected_account_id
         QM_WEB_BUCKET          = aws_s3_bucket.delivery["web"].id
         QM_API_FUNCTION        = aws_lambda_function.api.function_name
+        QM_WORKER_FUNCTION     = var.enable_workspace ? "${local.name}-worker" : ""
         QM_DISTRIBUTION_ID     = aws_cloudfront_distribution.site.id
         QM_PUBLIC_URL          = "https://${local.domain}"
-        QM_FREE_PLAN_STACK     = aws_cloudformation_stack.edge_free.name
+        QM_EXPECT_WORKSPACE    = tostring(var.enable_workspace)
       } : {}
       content {
         name  = environment_variable.key
@@ -151,8 +156,11 @@ resource "aws_codebuild_project" "release" {
     buildspec = each.key == "build" ? "buildspec.yml" : yamlencode({
       version = "0.2"
       phases = {
-        install = { commands = ["npm install --global node@24.20.0"] }
-        build   = { commands = ["node deploy.mjs"] }
+        install = { commands = ["npm install --prefix .local/toolchain --no-save --package-lock=false node@24.20.0"] }
+        build = { commands = [
+          "export PATH=\"$CODEBUILD_SRC_DIR/.local/toolchain/node_modules/.bin:$PATH\"",
+          "node deploy.mjs"
+        ] }
       }
     })
   }

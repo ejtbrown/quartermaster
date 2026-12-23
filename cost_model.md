@@ -2,6 +2,26 @@
 
 Status: design estimate, not a quote
 
+## Accepted design / same-origin authentication increment — October 6
+
+The first-party Cognito sign-in uses the existing Lambda, on-demand session table and Cognito Lite pool; there is no new always-running service or custom-domain distribution. Fonts are self-hosted, cached assets. One extra standard WAF rate rule limits `/api/auth/flow` to 30 requests per IP per five minutes. At the [published WAF rates](https://aws.amazon.com/waf/pricing/) checked October 6, the fixed ACL/rule component becomes **$7/month** (`$5 + 2 × $1`), an increase of **$1/month** over the earlier one-rule estimate. Ordinary request charges remain additional; no CAPTCHA, fraud-control subscription, managed-rule group or pricing-plan subscription is enabled. Older $6 WAF and $9.92 component examples below predate this increment. The $100 development budget is unchanged.
+
+## October operational increment
+
+The operational release adds one worker credential, a project-scoped alert encryption key, failure metrics/alarms, SQS, one-time Scheduler tasks, an on-demand deletion ledger, S3 operations and actual AI/speech usage. It adds no NAT, database minimum capacity, provisioned concurrency or continuously running runner. The alert key has a $1/month initial key charge before requests/rotation additions ([KMS pricing](https://aws.amazon.com/kms/pricing/), checked October 6); the extra credential uses the existing Secrets Manager rate assumption below. Do not treat the old $9.92 component illustration as the complete operational stack estimate.
+
+The $100/month development budget remains unchanged. AI admission is capped at 100 calls/day and speech at 900 billed-admission seconds/day, both globally and per tenant. Failed attempts consume limits. These controls bound those request volumes, not all AWS charges: storage, build minutes, active database time, logging, recovery and retries still need measured billing review. Ordinary idle periods have zero application compute; expiry and maintenance deadlines cause real, short-lived work rather than keep-alive traffic.
+
+## Current development decision — 2026-09-24
+
+This section supersedes older Free-plan and twice-daily/90-day assumptions below for development. The owner selected standard CloudFront + WAF and weekly historical snapshots. Ohio native PITR remains seven days; snapshots run every 12 hours with seven-day retention, plus Sundays at 00:00 UTC with 90-day retention from creation. Overlapping windows retain the longer-lived recovery point. Existing snapshots retain their original expiry; no pruning is authorized.
+
+At a constant illustrative 10 GB database, approximately 12 weekly snapshots older than PITR cost `12 * 10 * $0.021 = $2.52/month`, versus `$34.86` for 166 older twice-daily snapshots. Ohio backup rate rechecked 2026-09-24 via Price List SKU `PYNU7WJBSCTWR8XF`. Add database storage `$1.00` and one secret `$0.40` (regional rates in section 3.1), and standard WAF `$5/ACL + $1/rule = $6`: **$9.92/month steady-state component estimate**, saving about **$32.34/month** against the prior $42.26 example. Snapshot phase/size, PITR changed bytes and legacy recovery points affect actual cost. Savings phase in as existing recovery points expire.
+
+Standard WAF adds `$0.60/million requests` for the current one-rule configuration. CloudFront delivery has no monthly distribution fee, but requests, transfer, edge functions and invalidations are usage-billed. Its published monthly allowances are 1 TB transfer, 10 million requests and 2 million function invocations; these are shared with other account workloads, not guaranteed incremental credits. At low usage with available allowances the combined edge is roughly $6–$7/month; this is not a cap. No Free-plan S3/DNS credits are assumed. Photo storage, S3 operations, logging, shared DNS/state, CI, active database/Lambda/AI, regional recovery, taxes and support are excluded from $9.92.
+
+Current sources: [WAF pricing](https://aws.amazon.com/waf/pricing/), [CloudFront pay-as-you-go](https://aws.amazon.com/cloudfront/pricing/pay-as-you-go/), [overlapping backup rules](https://docs.aws.amazon.com/aws-backup/latest/devguide/plan-options-and-configuration.html), [existing recovery-point retention](https://docs.aws.amazon.com/aws-backup/latest/devguide/updating-a-backup-plan.html). Checked 2026-09-24. This is a bounded update, not a refresh of all older full-product scenarios. No workload measurement or completed rollout is implied.
+
 Currency: USD, public on-demand list prices
 
 Pricing region: US East (Ohio), with US West (Oregon) for proposed recovery copies and CloudFront global pricing
@@ -14,7 +34,7 @@ Month length: 730 hours
 
 Architecture modeled: full target in [DESIGN.md](DESIGN.md); the deployed development subset is recorded separately in [deployment evidence](docs/DEPLOYMENT-2026-09-07.md).
 
-Implementation update: the development data/governance foundation is deployed, including a $100/month budget and 90-day same-region snapshots. The first encrypted snapshot completed; no bill or steady workload has yet been measured. At an illustrative constant 10 GB database size, the mature retained database/secret/snapshot component is about **$36.26/month**, not $1.40; see section 5.3. This excludes activity, media, cross-region recovery, CI, other credentials, and shared-service charges. `CostScope` activation/reporting remains pending, so budget attribution is not ready despite the configured alerts.
+Historical initial-policy estimate: the development data/governance foundation was deployed with a $100/month budget and 90-day same-region snapshots. At an illustrative constant 10 GB database size, its initial twice-daily/90-day retained database/secret/snapshot component was about **$36.26/month**, not $1.40; see section 5.3 and the later weekly-history revision below. This excludes activity, media, cross-region recovery, CI, other credentials, and shared-service charges. `CostScope` was activated and verified Active on October 6; report lag and reconciliation of shared/untaggable charges remain, so alerts are not an immediate or complete billing cap.
 
 ## 1. How to read this model
 
@@ -52,7 +72,7 @@ The AWS Price List Query API is available through the local `default` profile an
 - One core API request produces 1.5 billable Data API request units on average. Validate this after query batching and payload measurements.
 - Preferred completed recovery-point age is ≤24 hours, with seven days the accepted data-loss tolerance if shorter protection is disproportionately expensive. Retain backups three months (90-day convention), with seven-day native PITR and 12-hour snapshots. Same-region snapshot retention is declared; cross-region database/media recovery is pending. No warm DR database. Costs are additive under sections 5.2 and 5.3.
 - The 24-hour regional recovery time is accepted in Q-031. Timed restore drills must demonstrate it; retain backup-and-restore rather than introducing a live standby or assuming the target has already been achieved.
-- `mac-dev` supplies iOS build/signing and `linux-dev` supplies Android build/test capacity. Their existing hardware/electricity/maintenance are outside the AWS bill; cloud mobile build fleets are not included.
+- Decision 0007 defers native apps, signing and their build coordinator. One web release serves phones and desktop; existing `mac-dev`/`linux-dev` hosts may support optional testing. Device/test-host costs are outside the AWS bill; no cloud mobile build fleet is included. This scope change does not itself alter the cloud runtime/AI/storage estimates.
 
 ## 3. Pricing provenance
 
@@ -202,7 +222,7 @@ retained_component ≈ $36.26/month
 
 This is a retained-data estimate, not the current bill or a complete $100 budget forecast. Initial months ramp up; exact snapshot timing, database size, PITR changes, and service accounting must be measured. A larger database changes the estimate proportionally. Cross-region copies and original-media recovery are not yet implemented or included; retaining full 90-day histories in both regions can materially increase cost and needs a revised plan before deployment.
 
-Terraform declares a project-scoped $100 monthly budget using `CostScope=Quartermaster-dev`. Activate and verify that cost-allocation tag and reconcile untaggable/shared charges. The operator supplied the recipient in protected configuration. Use actual 50/80/100% and forecast 80/100% notifications within the five-notification API limit. Budgets alerts can lag and do not cap the bill; runtime AI admission/usage controls remain unimplemented and AI stays disabled. The user-approved envelope does not validate the earlier illustrative workload.
+Terraform declares a project-scoped $100 monthly budget using `CostScope=Quartermaster-dev`. The billing tag was activated/verified on October 6 once AWS exposed it; repeat the discovery/activation runbook in a future account and reconcile untaggable/shared charges. The operator supplied the recipient in protected configuration. Use actual 50/80/100% and forecast 80/100% notifications within the five-notification API limit. Budgets alerts can lag and do not cap the bill. The October worker implements daily AI/voice admission limits (100 AI requests and 900 voice seconds globally and per tenant); AI is now enabled. The user-approved envelope does not validate the earlier illustrative workload.
 
 Resized-photo retention is now explicit: no age-based expiry while the user retains the photo and its asset exists. Include primary and recovery storage for retained resized bytes in addition to the rolling 15-day originals. Expired originals cannot regenerate resized photos. Storage scales with retained estate size, not just recent uploads; photo/asset/tenant deletion requires version-aware purge. Those workers and cross-region media copies are not deployed in the foundation.
 
@@ -334,9 +354,9 @@ DynamoDB can have near-zero request floor and very low simple-key request cost. 
 
 S3 Standard-IA can reduce storage after the required access window, but retrieval charges, per-object monitoring/transition, minimum size, and minimum duration apply. Images are multi-object groups (original + variants); keep thumbnails/display variants warm and lifecycle originals only after access telemetry and insurance/disaster retrieval objectives are known.
 
-### 8.7 CI and mobile builds
+### 8.7 CI and shared web delivery
 
-CodePipeline/CodeBuild use on-demand cloud jobs, with no provisioned runner fleet. Shared checks consume CodeBuild Linux minutes. iOS uses existing `mac-dev`; Android uses existing `linux-dev`. A coordinator started on this host for a mobile release polls the CodePipeline custom action over HTTPS and dispatches locally by SSH; no cloud bridge/VPN/NAT or paid macOS fleet is required. Include custom-action execution, artifact transfer, and tool downloads in CI usage. Local hardware, power, maintenance, storage, and owner time are real costs outside this AWS estimate; their availability affects mobile release time, not cloud uptime.
+CodePipeline/CodeBuild use on-demand cloud jobs, with no provisioned runner fleet. Shared web/API checks and builds consume CodeBuild Linux minutes, artifact storage/transfer and tool downloads. Decision 0007 removes the planned native SSH coordinator, signing and app-store release prerequisites from v1. Actual-device browser testing still costs time and potentially hardware; those costs are outside the AWS estimate. No cloud bridge/VPN/NAT or paid macOS fleet is required. This is a client-scope update, not a new price retrieval or measured AWS savings claim.
 
 ## 9. Runaway-cost protections
 

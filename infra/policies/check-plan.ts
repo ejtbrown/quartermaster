@@ -6,7 +6,7 @@ type Change = {
   address: string;
   type: string;
   mode?: string;
-  change: { actions: string[]; after?: Values | null };
+  change: { actions: string[]; before?: Values | null; after?: Values | null };
 };
 type Plan = {
   resource_changes?: Change[];
@@ -49,12 +49,30 @@ const allowedTypes = new Set([
   'aws_cloudfront_origin_access_control',
   'aws_cloudfront_function',
   'aws_cloudfront_distribution',
-  'aws_cloudformation_stack',
   'aws_codebuild_project',
   'aws_codebuild_webhook',
   'aws_codepipeline',
+  'aws_cognito_user_pool',
+  'aws_cognito_user_pool_client',
+  'aws_cognito_user_pool_domain',
+  'aws_secretsmanager_secret',
+  'aws_s3_bucket_cors_configuration',
+  'aws_s3_bucket_notification',
+  'aws_sqs_queue',
+  'aws_sqs_queue_policy',
+  'aws_scheduler_schedule_group',
+  'aws_lambda_event_source_mapping',
+  'aws_cloudwatch_metric_alarm',
+  'aws_cloudwatch_log_metric_filter',
+  'aws_kms_key',
+  'aws_kms_alias',
+  'aws_sns_topic_policy',
 ]);
 const taggable = new Set([
+  'aws_kms_key',
+  'aws_sqs_queue',
+  'aws_scheduler_schedule_group',
+  'aws_cloudwatch_metric_alarm',
   'aws_vpc',
   'aws_subnet',
   'aws_security_group',
@@ -75,9 +93,10 @@ const taggable = new Set([
   'aws_acm_certificate',
   'aws_wafv2_web_acl',
   'aws_cloudfront_distribution',
-  'aws_cloudformation_stack',
   'aws_codebuild_project',
   'aws_codepipeline',
+  'aws_cognito_user_pool',
+  'aws_secretsmanager_secret',
 ]);
 const expectedTags = {
   Application: 'Quartermaster',
@@ -119,6 +138,10 @@ export function inspectPlan(input: unknown): string[] {
       errors.push(`${resource.address}: ${message}`);
     if (resource.change.actions.includes('delete'))
       fail('Deletion or replacement requires a separately reviewed operation');
+    if (resource.change.actions.includes('forget')) {
+      fail('Forgetting state requires a separately reviewed operation');
+      continue;
+    }
     if (!allowedTypes.has(resource.type)) {
       fail(
         'Resource type is not approved for this foundation (warm capacity or scope expansion)',
@@ -134,6 +157,18 @@ export function inspectPlan(input: unknown): string[] {
           fail(`Missing or unexpected ${key} tag`);
     }
     switch (resource.type) {
+      case 'aws_kms_key':
+        if (
+          !resource.address.endsWith('aws_kms_key.operations') ||
+          value.deletion_window_in_days !== 30 ||
+          value.enable_key_rotation !== true
+        )
+          fail('Only the protected rotating operational-alert key is approved');
+        break;
+      case 'aws_kms_alias':
+        if (value.name !== 'alias/quartermaster-dev-operations')
+          fail('Only the project alert-key alias is approved');
+        break;
       case 'aws_rds_cluster': {
         const scaling = blocks(value.serverlessv2_scaling_configuration)[0];
         if (
@@ -219,28 +254,128 @@ export function inspectPlan(input: unknown): string[] {
             (rule) =>
               rule.status !== 'Disabled' &&
               !(
-                resource.address ===
+                (resource.address.endsWith(
+                  'aws_s3_bucket_lifecycle_configuration.media',
+                ) &&
+                  ['originals/', 'quarantine/', 'exports/'].includes(
+                    String(blocks(rule.filter)[0]?.prefix),
+                  ) &&
+                  blocks(rule.expiration)[0]?.days ===
+                    (blocks(rule.filter)[0]?.prefix === 'quarantine/'
+                      ? 1
+                      : 15) &&
+                  blocks(rule.noncurrent_version_expiration)[0]
+                    ?.noncurrent_days ===
+                    (blocks(rule.filter)[0]?.prefix === 'quarantine/'
+                      ? 1
+                      : 15)) ||
+                (resource.address ===
                   'aws_s3_bucket_lifecycle_configuration.build_artifacts' &&
-                rule.id === 'public-build-artifacts-30-days' &&
-                blocks(rule.filter)[0]?.prefix === 'quartermaster-dev/' &&
-                blocks(rule.expiration)[0]?.days === 30 &&
-                blocks(rule.noncurrent_version_expiration)[0]
-                  ?.noncurrent_days === 30
+                  rule.id === 'public-build-artifacts-30-days' &&
+                  blocks(rule.filter)[0]?.prefix === 'quartermaster-dev/' &&
+                  blocks(rule.expiration)[0]?.days === 30 &&
+                  blocks(rule.noncurrent_version_expiration)[0]
+                    ?.noncurrent_days === 30)
               ),
           )
         )
-          fail('Destructive content lifecycle awaits policy confirmation');
+          fail(
+            'Only approved originals, quarantine, export and build-artifact expiry is allowed; never resized-photo expiry',
+          );
         break;
       case 'aws_lambda_function':
         if (
           typeof value.reserved_concurrent_executions !== 'number' ||
           value.reserved_concurrent_executions < 1 ||
           value.reserved_concurrent_executions > 5 ||
-          Number(value.timeout) > 10 ||
+          Number(value.timeout) >
+            (value.function_name === 'quartermaster-dev-api'
+              ? 30
+              : value.function_name === 'quartermaster-dev-worker'
+                ? 180
+                : 10) ||
           blocks(value.vpc_config).length
         )
           fail(
             'Delivery Lambdas require bounded concurrency/timeouts and no VPC',
+          );
+        if (
+          value.function_name === 'quartermaster-dev-worker' &&
+          (value.reserved_concurrent_executions !== 2 ||
+            value.memory_size !== 1024)
+        )
+          fail('Worker requires reserved concurrency 2 and memory 1024 MB');
+        break;
+      case 'aws_sqs_queue':
+        if (
+          !['quartermaster-dev-jobs', 'quartermaster-dev-jobs-dlq'].includes(
+            String(value.name),
+          ) ||
+          value.sqs_managed_sse_enabled !== true ||
+          Number(value.message_retention_seconds) > 1209600
+        )
+          fail('Only encrypted, bounded development job queues are approved');
+        break;
+      case 'aws_lambda_event_source_mapping':
+        if (
+          value.batch_size !== 1 ||
+          blocks(value.scaling_config)[0]?.maximum_concurrency !== 2 ||
+          JSON.stringify(value.function_response_types) !==
+            '["ReportBatchItemFailures"]'
+        )
+          fail(
+            'Worker delivery must preserve bounded concurrency and partial-batch retries',
+          );
+        break;
+      case 'aws_cognito_user_pool':
+        if (
+          value.deletion_protection !== 'ACTIVE' ||
+          value.mfa_configuration !== 'ON' ||
+          value.user_pool_tier !== 'LITE' ||
+          blocks(value.admin_create_user_config)[0]
+            ?.allow_admin_create_user_only !== true ||
+          blocks(value.software_token_mfa_configuration)[0]?.enabled !== true
+        )
+          fail(
+            'Identity must remain invitation-only, TOTP-required, protected and Lite tier',
+          );
+        break;
+      case 'aws_cognito_user_pool_client':
+        if (
+          value.generate_secret !== false ||
+          JSON.stringify(
+            [
+              ...(Array.isArray(value.explicit_auth_flows)
+                ? value.explicit_auth_flows
+                : []),
+            ].sort(),
+          ) !==
+            '["ALLOW_ADMIN_USER_PASSWORD_AUTH","ALLOW_REFRESH_TOKEN_AUTH"]' ||
+          value.auth_session_validity !== 10 ||
+          value.allowed_oauth_flows_user_pool_client !== true ||
+          JSON.stringify(value.allowed_oauth_flows) !== '["code"]' ||
+          JSON.stringify(value.callback_urls) !==
+            '["https://qm.ejtbrown.com/api/auth/callback"]' ||
+          value.enable_token_revocation !== true ||
+          Number(value.access_token_validity) !== 1 ||
+          Number(value.id_token_validity) !== 1 ||
+          blocks(value.token_validity_units)[0]?.access_token !== 'hours' ||
+          blocks(value.token_validity_units)[0]?.id_token !== 'hours'
+        )
+          fail(
+            'Use the exact BFF callback, authorization code only, and one-hour identity tokens',
+          );
+        break;
+      case 'aws_secretsmanager_secret':
+        if (
+          ![
+            'quartermaster-dev/database-runtime',
+            'quartermaster-dev/database-worker',
+          ].includes(String(value.name)) ||
+          value.recovery_window_in_days !== 30
+        )
+          fail(
+            'Only the protected runtime database credential container is approved',
           );
         break;
       case 'aws_lambda_function_url':
@@ -255,33 +390,13 @@ export function inspectPlan(input: unknown): string[] {
           fail('Origins must always use SigV4');
         break;
       case 'aws_cloudfront_distribution':
-        if (
-          blocks(value.ordered_cache_behavior).length > 4 ||
-          blocks(value.logging_config).length
-        )
-          fail('Preserve FREE-plan behavior and logging limits');
+        if (!value.web_acl_id) fail('Preserve the development WAF association');
         if (
           blocks(value.viewer_certificate)[0]?.minimum_protocol_version !==
           'TLSv1.2_2021'
         )
           fail('Modern viewer TLS is required');
         break;
-      case 'aws_cloudformation_stack': {
-        try {
-          const template = JSON.parse(String(value.template_body));
-          const resources = Object.values(template.Resources) as Values[];
-          if (
-            resources.length !== 1 ||
-            resources[0]?.Type !== 'AWS::PricingPlanManager::Subscription' ||
-            (resources[0]?.Properties as Values)?.PlanTier !== 'FREE' ||
-            resources[0]?.DeletionPolicy !== 'Retain'
-          )
-            fail('Only the retained FREE edge subscription bridge is approved');
-        } catch {
-          fail('CloudFormation template must be known and reviewable');
-        }
-        break;
-      }
       case 'aws_cloudwatch_log_group':
         if (value.retention_in_days !== 30)
           fail('Delivery system logs require 30-day retention');
@@ -316,14 +431,27 @@ export function inspectPlan(input: unknown): string[] {
         break;
       case 'aws_backup_plan':
         if (
-          !blocks(value.rule).length ||
-          blocks(value.rule).some(
-            (rule) =>
-              blocks(rule.lifecycle)[0]?.delete_after !== 90 ||
-              rule.enable_continuous_backup !== false,
+          blocks(value.rule).length !== 2 ||
+          ![
+            ['database-every-12-hours', 'cron(0 0/12 * * ? *)', 7],
+            ['database-weekly-90-days', 'cron(0 0 ? * SUN *)', 90],
+          ].every(([name, schedule, retention]) =>
+            blocks(value.rule).some(
+              (rule) =>
+                rule.rule_name === name &&
+                rule.schedule === schedule &&
+                rule.schedule_expression_timezone === 'Etc/UTC' &&
+                blocks(rule.lifecycle)[0]?.delete_after === retention &&
+                rule.enable_continuous_backup === false &&
+                rule.target_vault_name === 'quartermaster-dev-database' &&
+                rule.start_window === 60 &&
+                rule.completion_window === 180,
+            ),
           )
         )
-          fail('Use 90-day snapshots, not a 90-day native PITR setting');
+          fail(
+            'Use 12-hour/seven-day and weekly/90-day snapshots in the development vault',
+          );
         break;
       case 'aws_backup_selection':
         if (

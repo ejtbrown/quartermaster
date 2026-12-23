@@ -25,6 +25,74 @@ function plan(
     ],
   };
 }
+it('requires invitation-only MFA identity and exact BFF callbacks', () => {
+  const pool = {
+    deletion_protection: 'ACTIVE',
+    mfa_configuration: 'ON',
+    user_pool_tier: 'LITE',
+    admin_create_user_config: [{ allow_admin_create_user_only: true }],
+    software_token_mfa_configuration: [{ enabled: true }],
+  };
+  expect(inspectPlan(plan('aws_cognito_user_pool', pool))).toEqual([]);
+  expect(
+    inspectPlan(
+      plan('aws_cognito_user_pool', { ...pool, mfa_configuration: 'OFF' }),
+    ).join(),
+  ).toContain('TOTP-required');
+  expect(
+    inspectPlan(
+      plan('aws_cognito_user_pool', {
+        ...pool,
+        admin_create_user_config: [{ allow_admin_create_user_only: false }],
+      }),
+    ).join(),
+  ).toContain('invitation-only');
+  const client = {
+    explicit_auth_flows: [
+      'ALLOW_ADMIN_USER_PASSWORD_AUTH',
+      'ALLOW_REFRESH_TOKEN_AUTH',
+    ],
+    auth_session_validity: 10,
+    generate_secret: false,
+    allowed_oauth_flows_user_pool_client: true,
+    allowed_oauth_flows: ['code'],
+    callback_urls: ['https://qm.ejtbrown.com/api/auth/callback'],
+    enable_token_revocation: true,
+    access_token_validity: 1,
+    id_token_validity: 1,
+    token_validity_units: [{ access_token: 'hours', id_token: 'hours' }],
+  };
+  expect(inspectPlan(plan('aws_cognito_user_pool_client', client))).toEqual([]);
+  expect(
+    inspectPlan(
+      plan('aws_cognito_user_pool_client', {
+        ...client,
+        allowed_oauth_flows: ['implicit'],
+      }),
+    ).join(),
+  ).toContain('authorization code only');
+  expect(
+    inspectPlan(
+      plan('aws_cognito_user_pool_client', {
+        ...client,
+        callback_urls: ['https://attacker.example'],
+      }),
+    ).join(),
+  ).toContain('exact BFF callback');
+});
+it('permits only the protected runtime credential container, never secret values', () => {
+  expect(
+    inspectPlan(
+      plan('aws_secretsmanager_secret', {
+        name: 'quartermaster-dev/database-runtime',
+        recovery_window_in_days: 30,
+      }),
+    ),
+  ).toEqual([]);
+  expect(
+    inspectPlan(plan('aws_secretsmanager_secret_version', {})).join(),
+  ).toContain('not approved');
+});
 const database = {
   engine: 'aurora-postgresql',
   engine_version: '16.14',
@@ -37,6 +105,106 @@ const database = {
     { min_capacity: 0, max_capacity: 4, seconds_until_auto_pause: 300 },
   ],
 };
+it('permits only bounded on-demand worker resources and never resized photo expiry', () => {
+  const worker = {
+    function_name: 'quartermaster-dev-worker',
+    timeout: 180,
+    reserved_concurrent_executions: 2,
+    memory_size: 1024,
+    vpc_config: [],
+  };
+  expect(inspectPlan(plan('aws_lambda_function', worker))).toEqual([]);
+  expect(
+    inspectPlan(
+      plan('aws_lambda_function', { ...worker, memory_size: 4096 }),
+    ).join(),
+  ).toContain('memory 1024');
+  const queue = {
+    name: 'quartermaster-dev-jobs',
+    sqs_managed_sse_enabled: true,
+    message_retention_seconds: 345600,
+  };
+  expect(inspectPlan(plan('aws_sqs_queue', queue))).toEqual([]);
+  expect(
+    inspectPlan(
+      plan('aws_sqs_queue', { ...queue, sqs_managed_sse_enabled: false }),
+    ).join(),
+  ).toContain('encrypted');
+  expect(
+    inspectPlan(
+      plan('aws_s3_bucket_lifecycle_configuration', {
+        rule: [
+          {
+            status: 'Enabled',
+            filter: [{ prefix: 'resized/' }],
+            expiration: [{ days: 15 }],
+          },
+        ],
+      }),
+    ).join(),
+  ).toContain('never resized');
+  const key = plan('aws_kms_key', {
+    enable_key_rotation: true,
+    deletion_window_in_days: 30,
+  });
+  key.resource_changes[0]!.address = 'module.foundation.aws_kms_key.operations';
+  expect(inspectPlan(key)).toEqual([]);
+});
+
+const backupRules = [
+  {
+    rule_name: 'database-every-12-hours',
+    schedule: 'cron(0 0/12 * * ? *)',
+    lifecycle: [{ delete_after: 7 }],
+  },
+  {
+    rule_name: 'database-weekly-90-days',
+    schedule: 'cron(0 0 ? * SUN *)',
+    lifecycle: [{ delete_after: 90 }],
+  },
+].map((rule) => ({
+  ...rule,
+  target_vault_name: 'quartermaster-dev-database',
+  schedule_expression_timezone: 'Etc/UTC',
+  start_window: 60,
+  completion_window: 180,
+  enable_continuous_backup: false,
+}));
+
+it('accepts frequent recent backups and weekly historical backups', () => {
+  expect(inspectPlan(plan('aws_backup_plan', { rule: backupRules }))).toEqual(
+    [],
+  );
+});
+it('rejects missing, duplicate or incorrectly retained backup tiers', () => {
+  for (const rules of [
+    backupRules.slice(0, 1),
+    [backupRules[0], backupRules[0]],
+    backupRules.map((rule) => ({ ...rule, lifecycle: [{ delete_after: 90 }] })),
+  ]) {
+    expect(
+      inspectPlan(plan('aws_backup_plan', { rule: rules })).join(),
+    ).toContain('12-hour/seven-day');
+  }
+});
+it('rejects forgetting state, including the abandoned edge stack', () => {
+  const retained = {
+    resource_changes: [
+      {
+        address: 'aws_cloudformation_stack.edge_free',
+        type: 'aws_cloudformation_stack',
+        change: {
+          actions: ['forget'],
+          before: { name: 'quartermaster-dev-edge-free' },
+          after: null,
+        },
+      },
+    ],
+  };
+  expect(inspectPlan(retained).join()).toContain('separately reviewed');
+  retained.resource_changes[0]!.address = 'aws_cloudformation_stack.unrelated';
+  expect(inspectPlan(retained).join()).toContain('separately reviewed');
+});
 
 it('accepts the private zero-minimum database contract', () =>
   expect(inspectPlan(plan('aws_rds_cluster', database))).toEqual([]));
@@ -156,7 +324,7 @@ it('rejects a paid or opaque CloudFormation subscription', () => {
     ).toBeGreaterThan(0);
   }
 });
-it('accepts only the narrow FREE subscription bridge', () =>
+it('rejects recreating the abandoned FREE subscription bridge', () =>
   expect(
     inspectPlan(
       plan('aws_cloudformation_stack', {
@@ -171,7 +339,7 @@ it('accepts only the narrow FREE subscription bridge', () =>
         }),
       }),
     ),
-  ).toEqual([]));
+  ).not.toEqual([]));
 it('rejects privileged CI and unbounded compute', () =>
   expect(
     inspectPlan(
